@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS guilds (
   seq INTEGER NOT NULL DEFAULT 0,  -- last entry number
   head TEXT NOT NULL,              -- hash of the last entry (genesis hash when empty)
   failures INTEGER NOT NULL DEFAULT 0,
+  gen INTEGER NOT NULL DEFAULT 0,  -- bumped on every enable/disable; a stale cron run can't write
   last_run TEXT
 );
 
@@ -24,4 +25,10 @@ CREATE TABLE IF NOT EXISTS checkpoints (
   seq INTEGER NOT NULL,
   body TEXT NOT NULL,
   PRIMARY KEY (guild_id, seq)
+);
+
+-- Discord interaction ids already handled (blocks replays inside the 5-minute window).
+CREATE TABLE IF NOT EXISTS seen (
+  id TEXT PRIMARY KEY,
+  at INTEGER NOT NULL
 );

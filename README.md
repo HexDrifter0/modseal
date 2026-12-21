@@ -26,7 +26,9 @@ Mod logs are usually a channel or a database that whoever runs the bot can quiet
 | Delete / insert / reorder entries | broken `prev` link, wrong `seq` |
 | Cut entries off the end | a valid checkpoint covers a `seq` past the end |
 | Re-sign with your own key | verifier pins the site's public key |
-| Forge a Discord interaction | Ed25519 request signature + 5 min replay window |
+| Forge a Discord interaction | Ed25519 request signature, 5 min window, each interaction id runs once |
+| Disable/purge while a sync is running | every write is gated on the guild's generation counter |
+| Strip all signatures | verifier reports *not fully sealed*, never *intact* |
 
 ## Threat model and limits
 
@@ -34,7 +36,14 @@ Mod logs are usually a channel or a database that whoever runs the bot can quiet
 - It only sees what the Discord audit log shows, and only from `/modseal enable` onwards (Discord keeps audit logs 45 days).
 - Entries between the last checkpoint and an export are reported as *not signed yet*, not as valid.
 - The operator holds the signing key. Whoever holds the key could rewrite the whole chain and re-sign it. That's why checkpoints are worth copying elsewhere (for example a server's own exports kept over time): an old export with a valid signature contradicts a rewritten chain. Publishing checkpoints to an external transparency log is the next step.
+- **Rollback.** An old export that ends at an earlier seal still verifies. If you need to prove "nothing after X", compare with the latest export or `/modseal status` head you saw.
+- **One signing key.** Checkpoints don't carry a key id yet, so rotating `SIGNING_JWK` would make older seals fail. Key versioning is on the roadmap.
+- **Big servers.** Exports and `/modseal verify` cover the first 20,000 entries; paginated exports are the next step.
 - Not a backup: if the database is deleted, the log is gone (but nothing fake can be passed off as real).
+
+## Reviews
+
+The code was reviewed by DeepSeek and ChatGPT acting as security reviewers. Their findings (verifier trusting a file's own key, unsigned logs shown as OK, purge/disable races, interaction replay, unbounded inputs) were fixed, each with a test.
 
 ## Privacy (RGPD / GDPR)
 
