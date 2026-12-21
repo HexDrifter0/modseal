@@ -62,6 +62,8 @@ h3 { margin: 1.6rem 0 0.5rem; font-size: 1.05rem; }
 .result { margin-top: 1.4rem; padding: 1rem 1.2rem; border-radius: 10px; border: 1px solid var(--line); }
 .result p { margin: 0.2rem 0; }
 .result.ok { border-color: #2f5a3d; background: #121b15; }
+.result.warn { border-color: #6a5420; background: #1c1810; }
+.warn .verdict { color: #e0b04a; }
 .result.bad { border-color: #6a2020; background: #1e1111; }
 .verdict { font-weight: 800; font-size: 1.35rem; }
 .ok .verdict { color: var(--ok); }

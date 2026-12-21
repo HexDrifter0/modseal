@@ -19,7 +19,7 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 const result = $<HTMLDivElement>('result');
 const list = $<HTMLOListElement>('entries');
 const keyline = $<HTMLSpanElement>('keyline');
-const MAX_BYTES = 30 * 1024 * 1024;
+const MAX_BYTES = 20 * 1024 * 1024;
 
 let pinnedKey: string | null = null;
 
@@ -39,7 +39,7 @@ async function loadKey() {
       a.rel = 'noopener';
     }
   } catch {
-    keyline.textContent = 'Signing key: unavailable (files are checked against their own key)';
+    keyline.textContent = 'Signing key: unavailable right now';
   }
 }
 
@@ -76,19 +76,19 @@ function problemText(p: Problem): string {
 function render(file: ExportFile | null, r: VerifyResult, demo: boolean) {
   result.hidden = false;
   result.replaceChildren();
-  result.className = 'result ' + (r.ok ? 'ok' : 'bad');
-  const head = el('p', 'verdict', r.ok ? 'Seal intact' : 'Seal broken');
+  const partial = r.ok && !r.sealed;
+  result.className = 'result ' + (r.sealed ? 'ok' : partial ? 'warn' : 'bad');
+  const head = el('p', 'verdict', r.sealed ? 'Seal intact' : partial ? 'Chain intact, not fully sealed' : 'Seal broken');
   const sub = el(
     'p',
     'muted',
     r.ok
       ? `${r.entries} actions, ${r.validCheckpoints} valid signatures, signed up to #${r.lastSignedSeq}.` +
-          (r.unsignedTail ? ` ${r.unsignedTail} newest not signed yet.` : '')
+          (r.unsignedTail ? ` ${r.unsignedTail} newest not signed: they can’t be proven yet.` : '')
       : `${r.problems.length} problem${r.problems.length === 1 ? '' : 's'} found` + (r.firstBad !== null ? `, starting at #${r.firstBad}.` : '.'),
   );
   result.append(head, sub);
   if (demo) result.append(el('p', 'muted small', 'Demo log made in your browser with a throwaway key.'));
-  if (!demo && pinnedKey === null) result.append(el('p', 'muted small', 'Couldn’t load the site key, so this file was checked against its own key.'));
   // A rewritten chain only shows up at the seals: the edit is somewhere after the last good seal.
   const heads = r.problems.filter((p): p is Extract<Problem, { kind: 'head' }> => p.kind === 'head').map((p) => p.seq);
   const firstHead = heads.length ? Math.min(...heads) : null;
@@ -97,7 +97,7 @@ function render(file: ExportFile | null, r: VerifyResult, demo: boolean) {
   if (!r.ok) {
     const ul = el('ul', 'problems');
     for (const p of r.problems.slice(0, 12)) ul.append(el('li', '', problemText(p)));
-    if (r.problems.length > 12) ul.append(el('li', 'muted', `…and ${r.problems.length - 12} more.`));
+    if (r.problems.length > 12 || r.truncated) ul.append(el('li', 'muted', `…and more.`));
     result.append(ul);
   }
 
@@ -130,22 +130,32 @@ function fmt(ts: unknown) {
   return isNaN(d.getTime()) ? '' : d.toLocaleString();
 }
 
+const fail = (detail: string): VerifyResult => ({
+  ok: false, sealed: false, entries: 0, checkpoints: 0, validCheckpoints: 0, lastSignedSeq: 0, unsignedTail: 0, firstBad: null,
+  problems: [{ kind: 'format', detail }],
+});
+
 async function check(text: string) {
   let data: unknown;
   try {
     data = JSON.parse(text);
   } catch {
-    render(null, { ok: false, entries: 0, checkpoints: 0, validCheckpoints: 0, lastSignedSeq: 0, unsignedTail: 0, firstBad: null, problems: [{ kind: 'format', detail: 'not JSON' }] }, false);
+    render(null, fail('not JSON'), false);
     return;
   }
-  const r = await verifyExport(data, pinnedKey ?? undefined);
-  render(data as ExportFile, r, false);
+  if (pinnedKey === null) await loadKey();
+  if (pinnedKey === null) {
+    // Never fall back to the key inside the file: anyone can sign a fake log with their own key.
+    render(null, fail('couldn’t load modseal.pages.dev’s signing key, try again'), false);
+    return;
+  }
+  render(data as ExportFile, await verifyExport(data, pinnedKey), false);
 }
 
 async function handleFile(f: File | undefined) {
   if (!f) return;
   if (f.size > MAX_BYTES) {
-    render(null, { ok: false, entries: 0, checkpoints: 0, validCheckpoints: 0, lastSignedSeq: 0, unsignedTail: 0, firstBad: null, problems: [{ kind: 'format', detail: 'file over 30 MB' }] }, false);
+    render(null, fail('file over 20 MB'), false);
     return;
   }
   await check(await f.text());

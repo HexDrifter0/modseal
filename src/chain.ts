@@ -141,9 +141,15 @@ export interface VerifyResult {
   validCheckpoints: number;
   lastSignedSeq: number; // highest seq covered by a valid signature
   unsignedTail: number; // entries after the last valid checkpoint
+  sealed: boolean; // every entry is covered by a valid signature from the trusted key
   firstBad: number | null; // first entry that fails, if any
   problems: Problem[];
+  truncated?: boolean; // more problems than MAX_PROBLEMS
 }
+
+const MAX_PROBLEMS = 100;
+const short = (x: unknown, n: number) => typeof x === 'string' && x.length <= n;
+const optShort = (x: unknown, n: number) => x === null || short(x, n);
 
 const ID = /^\d{1,25}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -153,19 +159,20 @@ function looksLikeEntry(e: unknown): e is Entry {
   const x = e as Record<string, unknown>;
   return (
     x.v === 1 &&
-    typeof x.g === 'string' &&
+    short(x.g, 25) &&
     Number.isSafeInteger(x.seq) &&
-    typeof x.aid === 'string' &&
+    short(x.aid, 25) &&
     Number.isSafeInteger(x.at) &&
-    typeof x.an === 'string' &&
-    (x.actor === null || typeof x.actor === 'string') &&
-    (x.target === null || typeof x.target === 'string') &&
-    (x.reason === null || typeof x.reason === 'string') &&
+    short(x.an, 64) &&
+    optShort(x.actor, 25) &&
+    optShort(x.target, 25) &&
+    optShort(x.reason, 512) &&
     Array.isArray(x.changes) &&
-    x.changes.every((c) => typeof c === 'string') &&
-    typeof x.ts === 'string' &&
-    typeof x.prev === 'string' &&
-    typeof x.hash === 'string'
+    x.changes.length <= 32 &&
+    x.changes.every((c) => short(c, 64)) &&
+    short(x.ts, 40) &&
+    short(x.prev, 64) &&
+    short(x.hash, 64)
   );
 }
 
@@ -173,20 +180,21 @@ function looksLikeCheckpoint(c: unknown): c is Checkpoint {
   if (!c || typeof c !== 'object') return false;
   const x = c as Record<string, unknown>;
   return (
-    typeof x.g === 'string' &&
+    short(x.g, 25) &&
     Number.isSafeInteger(x.seq) &&
-    typeof x.head === 'string' &&
-    typeof x.ts === 'string' &&
-    typeof x.sig === 'string'
+    (x.seq as number) >= 1 &&
+    short(x.head, 64) &&
+    short(x.ts, 40) &&
+    short(x.sig, 128)
   );
 }
 
 /**
  * Check a whole export: every link, every hash, every signature.
- * `trustedKey` is the key the verifier pinned (from modseal.pages.dev); if the
- * file carries a different key, that alone is a failure.
+ * `trustedKey` is the key the verifier pinned (from modseal.pages.dev), never the
+ * key inside the file. If the file carries a different key, that alone is a failure.
  */
-export async function verifyExport(file: unknown, trustedKey?: string): Promise<VerifyResult> {
+export async function verifyExport(file: unknown, trustedKey: string): Promise<VerifyResult> {
   const res: VerifyResult = {
     ok: false,
     entries: 0,
@@ -194,11 +202,13 @@ export async function verifyExport(file: unknown, trustedKey?: string): Promise<
     validCheckpoints: 0,
     lastSignedSeq: 0,
     unsignedTail: 0,
+    sealed: false,
     firstBad: null,
     problems: [],
   };
   const bad = (p: Problem, seq?: number) => {
-    res.problems.push(p);
+    if (res.problems.length < MAX_PROBLEMS) res.problems.push(p);
+    else res.truncated = true;
     if (seq !== undefined && (res.firstBad === null || seq < res.firstBad)) res.firstBad = seq;
   };
 
@@ -219,14 +229,13 @@ export async function verifyExport(file: unknown, trustedKey?: string): Promise<
     bad({ kind: 'format', detail: 'too large' });
     return res;
   }
-  const keyB64 = trustedKey ?? f.public_key;
-  if (trustedKey && trustedKey !== f.public_key) bad({ kind: 'key' });
+  if (trustedKey !== f.public_key) bad({ kind: 'key' });
 
   let key: CryptoKey | null = null;
   try {
-    key = await importPublicKey(keyB64);
+    key = await importPublicKey(trustedKey);
   } catch {
-    bad({ kind: 'format', detail: 'bad public key' });
+    bad({ kind: 'format', detail: 'bad trusted key' });
   }
 
   const g = f.guild_id;
@@ -255,11 +264,17 @@ export async function verifyExport(file: unknown, trustedKey?: string): Promise<
   }
 
   // 2) Check the signed checkpoints against the chain.
+  const seenSeq = new Set<number>();
   for (const c of f.checkpoints) {
     if (!looksLikeCheckpoint(c) || c.g !== g) {
       bad({ kind: 'format', detail: 'checkpoint malformed' });
       continue;
     }
+    if (seenSeq.has(c.seq)) {
+      bad({ kind: 'format', detail: `duplicate checkpoint #${c.seq}` });
+      continue;
+    }
+    seenSeq.add(c.seq);
     const sigOk = key ? await verifyCheckpointSig(c, key) : false;
     if (!sigOk) {
       bad({ kind: 'sig', seq: c.seq }, c.seq >= 1 ? c.seq : undefined);
@@ -270,7 +285,7 @@ export async function verifyExport(file: unknown, trustedKey?: string): Promise<
       bad({ kind: 'missing', seq: c.seq, have: f.entries.length }, f.entries.length + 1);
       continue;
     }
-    if (c.seq >= 1 && hashes[c.seq - 1] !== c.head) {
+    if (hashes[c.seq - 1] !== c.head) {
       bad({ kind: 'head', seq: c.seq }, c.seq);
       continue;
     }
@@ -279,6 +294,8 @@ export async function verifyExport(file: unknown, trustedKey?: string): Promise<
   }
 
   res.unsignedTail = Math.max(0, f.entries.length - res.lastSignedSeq);
-  res.ok = res.problems.length === 0;
+  res.ok = res.problems.length === 0 && !res.truncated;
+  // "ok" = nothing contradicts the chain. "sealed" = every entry is also signed by the trusted key.
+  res.sealed = res.ok && res.unsignedTail === 0;
   return res;
 }
