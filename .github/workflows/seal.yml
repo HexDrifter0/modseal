@@ -1,0 +1,18 @@
+name: seal
+# Free scheduler: asks the site to pull new audit log entries and sign a checkpoint.
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  seal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Run seal
+        env:
+          KEY: ${{ secrets.MODSEAL_CRON_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then echo "MODSEAL_CRON_KEY not set"; exit 0; fi
+          curl -fsS -X POST -H "x-modseal-key: $KEY" https://modseal.pages.dev/api/cron
