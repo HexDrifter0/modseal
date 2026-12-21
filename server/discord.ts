@@ -31,6 +31,7 @@ export const ACTIONS: Record<number, string> = {
   30: 'ROLE_CREATE',
   31: 'ROLE_UPDATE',
   32: 'ROLE_DELETE',
+  33: 'ROLE_REORDER', // undocumented, seen live when a role is moved
   40: 'INVITE_CREATE',
   41: 'INVITE_UPDATE',
   42: 'INVITE_DELETE',
