@@ -24,6 +24,7 @@ export interface GuildRow {
   seq: number;
   head: string;
   failures: number;
+  gen: number;
   last_run: string | null;
 }
 
@@ -54,7 +55,12 @@ export async function enableGuild(db: D1Database, id: string, nowMs: number): Pr
   const g = await getGuild(db, id);
   if (g?.enabled) return 'already';
   if (g) {
-    await db.prepare('UPDATE guilds SET enabled = 1, failures = 0 WHERE id = ?').bind(id).run();
+    // Explicit re-enable: record from now on, skip what happened while it was off.
+    // The skip itself is visible: a gap in audit ids, and enabled_at changes.
+    await db
+      .prepare('UPDATE guilds SET enabled = 1, failures = 0, gen = gen + 1, after_id = ?, enabled_at = ? WHERE id = ?')
+      .bind(timeToSnowflake(nowMs), new Date(nowMs).toISOString(), id)
+      .run();
     return 'enabled';
   }
   await db
@@ -72,7 +78,7 @@ export async function disableGuild(db: D1Database, id: string, purge: boolean): 
       db.prepare('DELETE FROM guilds WHERE id = ?').bind(id),
     ]);
   } else {
-    await db.prepare('UPDATE guilds SET enabled = 0 WHERE id = ?').bind(id).run();
+    await db.prepare('UPDATE guilds SET enabled = 0, gen = gen + 1 WHERE id = ?').bind(id).run();
   }
 }
 
@@ -87,7 +93,7 @@ export async function ingestGuild(
   signer: Signer,
   g: GuildRow,
   nowMs: number,
-): Promise<{ added: number; error?: number }> {
+): Promise<{ added: number; error?: number; stale?: boolean }> {
   const db = env.DB;
   const nowIso = new Date(nowMs).toISOString();
   let audit;
@@ -98,9 +104,10 @@ export async function ingestGuild(
     const failures = g.failures + 1;
     // Lost access (kicked / permission removed) for a long time: pause, keep the data.
     const pause = failures >= LIMITS.maxFailures && (status === 403 || status === 404 || status === 401);
+    // Never turns a guild back on, and does nothing if it was disabled meanwhile.
     await db
-      .prepare('UPDATE guilds SET failures = ?, last_run = ?, enabled = ? WHERE id = ?')
-      .bind(failures, nowIso, pause ? 0 : 1, g.id)
+      .prepare('UPDATE guilds SET failures = ?, last_run = ?, enabled = CASE WHEN ? THEN 0 ELSE enabled END WHERE id = ? AND gen = ?')
+      .bind(failures, nowIso, pause ? 1 : 0, g.id, g.gen)
       .run();
     return { added: 0, error: status };
   }
@@ -115,27 +122,35 @@ export async function ingestGuild(
     seq++;
     const base: Omit<Entry, 'hash'> = { v: 1, g: g.id, seq, ...fact, ts: snowflakeTime(fact.aid), prev };
     const entry: Entry = { ...base, hash: await entryHash(base) };
-    stmts.push(db.prepare('INSERT INTO entries (guild_id, seq, aid, body) VALUES (?, ?, ?, ?)').bind(g.id, seq, fact.aid, canonical(entry)));
+    stmts.push(db.prepare(INSERT_ENTRY).bind(g.id, seq, fact.aid, canonical(entry), g.id, g.seq, g.gen));
     prev = entry.hash;
     after = fact.aid;
   }
 
   if (stmts.length === 0) {
-    await db.prepare('UPDATE guilds SET failures = 0, last_run = ? WHERE id = ?').bind(nowIso, g.id).run();
+    await db.prepare('UPDATE guilds SET failures = 0, last_run = ? WHERE id = ? AND gen = ?').bind(nowIso, g.id, g.gen).run();
     return { added: 0 };
   }
 
   const cp: Omit<Checkpoint, 'sig'> = { g: g.id, seq, head: prev, ts: nowIso };
   const signed: Checkpoint = { ...cp, sig: await signer.sign(checkpointMessage(cp)) };
-  stmts.push(db.prepare('INSERT INTO checkpoints (guild_id, seq, body) VALUES (?, ?, ?)').bind(g.id, seq, canonical(signed)));
+  stmts.push(db.prepare(INSERT_CHECKPOINT).bind(g.id, seq, canonical(signed), g.id, g.seq, g.gen));
   stmts.push(
     db
-      .prepare('UPDATE guilds SET seq = ?, head = ?, after_id = ?, failures = 0, last_run = ? WHERE id = ? AND seq = ?')
-      .bind(seq, prev, after, nowIso, g.id, g.seq),
+      .prepare('UPDATE guilds SET seq = ?, head = ?, after_id = ?, failures = 0, last_run = ? WHERE id = ? AND seq = ? AND gen = ? AND enabled = 1')
+      .bind(seq, prev, after, nowIso, g.id, g.seq, g.gen),
   );
-  await db.batch(stmts);
-  return { added: seq - g.seq };
+  const out = await db.batch(stmts);
+  // The gated statements write nothing if the guild changed underneath us.
+  const updated = (out[out.length - 1] as { meta?: { changes?: number } } | undefined)?.meta?.changes ?? 0;
+  return updated ? { added: seq - g.seq } : { added: 0, stale: true };
 }
+
+// Every write in a batch only happens if the guild still exists, is on, and hasn't
+// changed since this run read it. A purge or disable in the middle wins.
+const GATE = 'WHERE EXISTS (SELECT 1 FROM guilds WHERE id = ? AND seq = ? AND gen = ? AND enabled = 1)';
+const INSERT_ENTRY = `INSERT INTO entries (guild_id, seq, aid, body) SELECT ?, ?, ?, ? ${GATE}`;
+const INSERT_CHECKPOINT = `INSERT INTO checkpoints (guild_id, seq, body) SELECT ?, ?, ? ${GATE}`;
 
 export async function runCron(env: Env, fetcher: Fetcher, nowMs: number) {
   const signer = await loadSigner(env.SIGNING_JWK);
@@ -143,7 +158,7 @@ export async function runCron(env: Env, fetcher: Fetcher, nowMs: number) {
     .prepare('SELECT * FROM guilds WHERE enabled = 1 ORDER BY COALESCE(last_run, \'\') ASC LIMIT ?')
     .bind(LIMITS.guildsPerRun)
     .all<GuildRow>();
-  const report: Array<{ guild: string; added: number; error?: number }> = [];
+  const report: Array<{ guild: string; added: number; error?: number; stale?: boolean }> = [];
   for (const g of results) {
     try {
       report.push({ guild: g.id, ...(await ingestGuild(env, fetcher, signer, g, nowMs)) });
@@ -154,21 +169,31 @@ export async function runCron(env: Env, fetcher: Fetcher, nowMs: number) {
   return report;
 }
 
-export async function buildExport(env: Env, guildId: string, publicKey: string, nowMs: number): Promise<ExportFile> {
+export async function buildExport(env: Env, guildId: string, signer: Signer, nowMs: number, sealNow = true): Promise<ExportFile> {
   const [ents, cps] = await Promise.all([
     env.DB.prepare('SELECT body FROM entries WHERE guild_id = ? ORDER BY seq ASC LIMIT ?').bind(guildId, LIMITS.maxEntries).all<{ body: string }>(),
-    env.DB.prepare('SELECT body FROM checkpoints WHERE guild_id = ? ORDER BY seq ASC').bind(guildId).all<{ body: string }>(),
+    env.DB.prepare('SELECT body FROM checkpoints WHERE guild_id = ? AND seq <= ? ORDER BY seq ASC').bind(guildId, LIMITS.maxEntries).all<{ body: string }>(),
   ]);
+  const entries = ents.results.map((r) => JSON.parse(r.body) as Entry);
+  const checkpoints = cps.results.map((r) => JSON.parse(r.body) as Checkpoint).filter((c) => c.seq <= entries.length);
+  // Seal the newest entry at export time too, so a fresh export has no unsigned tail.
+  const last = entries[entries.length - 1];
+  if (sealNow && last && checkpoints[checkpoints.length - 1]?.seq !== last.seq) {
+    const cp = { g: guildId, seq: last.seq, head: last.hash, ts: new Date(nowMs).toISOString() };
+    checkpoints.push({ ...cp, sig: await signer.sign(checkpointMessage(cp)) });
+  }
   return {
     format: FORMAT,
     guild_id: guildId,
     generated_at: new Date(nowMs).toISOString(),
-    public_key: publicKey,
-    entries: ents.results.map((r) => JSON.parse(r.body) as Entry),
-    checkpoints: cps.results.map((r) => JSON.parse(r.body) as Checkpoint),
+    public_key: signer.publicKey,
+    entries,
+    checkpoints,
   };
 }
 
-export async function verifyGuild(env: Env, guildId: string, publicKey: string, nowMs: number): Promise<VerifyResult> {
-  return verifyExport(await buildExport(env, guildId, publicKey, nowMs), publicKey);
+/** Recheck what is stored, using only the signatures written at ingest time. */
+export async function verifyGuild(env: Env, guildId: string, signer: Signer, nowMs: number): Promise<VerifyResult> {
+  // No export-time seal: /verify must judge the stored history, not a fresh signature over it.
+  return verifyExport(await buildExport(env, guildId, signer, nowMs, false), signer.publicKey);
 }

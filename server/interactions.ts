@@ -1,5 +1,5 @@
 import type { VerifyResult } from '../src/chain';
-import { buildExport, disableGuild, enableGuild, getGuild, loadSigner, verifyGuild } from './core';
+import { disableGuild, enableGuild, getGuild, loadSigner, verifyGuild } from './core';
 import { hasPerm, PERM, verifyInteraction } from './discord';
 import { LIMITS, type Env } from './env';
 import { json, signExportLink } from './util';
@@ -13,7 +13,7 @@ function reply(content: string): Response {
 export function describe(r: VerifyResult): string {
   if (r.entries === 0) return 'Nothing sealed yet. Actions show up a few minutes after they happen.';
   if (r.ok) {
-    const tail = r.unsignedTail ? ` ${r.unsignedTail} newest not signed yet.` : '';
+    const tail = r.unsignedTail ? ` ⚠️ ${r.unsignedTail} newest not signed yet, so they can’t be proven until the next seal.` : '';
     return `✅ Chain intact: ${r.entries} actions, ${r.validCheckpoints} valid signatures, signed up to #${r.lastSignedSeq}.${tail}`;
   }
   const first = r.problems[0];
@@ -29,8 +29,10 @@ export function describe(r: VerifyResult): string {
 }
 
 export async function handleInteraction(req: Request, env: Env, origin: string, nowMs = Date.now()): Promise<Response> {
+  const len = Number(req.headers.get('content-length') ?? '0');
+  if (!Number.isFinite(len) || len > 64_000) return json({ error: 'too_large' }, 413);
   const body = await req.text();
-  if (body.length > 64_000) return json({ error: 'too_large' }, 413);
+  if (new TextEncoder().encode(body).length > 64_000) return json({ error: 'too_large' }, 413);
   const ok = await verifyInteraction(
     env.DISCORD_PUBLIC_KEY ?? '',
     req.headers.get('x-signature-ed25519'),
@@ -41,6 +43,7 @@ export async function handleInteraction(req: Request, env: Env, origin: string, 
   if (!ok) return new Response('invalid request signature', { status: 401 });
 
   let i: {
+    id?: string;
     type: number;
     guild_id?: string;
     member?: { permissions?: string };
@@ -52,6 +55,12 @@ export async function handleInteraction(req: Request, env: Env, origin: string, 
     return json({ error: 'bad_json' }, 400);
   }
   if (i.type === 1) return json({ type: 1 }); // PING
+  // Replay guard: each signed interaction runs once.
+  if (typeof i.id !== 'string' || !/^\d{1,25}$/.test(i.id)) return json({ error: 'bad_request' }, 400);
+  const nowSec = Math.floor(nowMs / 1000);
+  const fresh = await env.DB.prepare('INSERT OR IGNORE INTO seen (id, at) VALUES (?, ?)').bind(i.id, nowSec).run();
+  if (!fresh.meta?.changes) return json({ error: 'replay' }, 409);
+  await env.DB.prepare('DELETE FROM seen WHERE at < ?').bind(nowSec - 900).run();
   if (i.type !== 2 || i.data?.name !== 'modseal') return reply('Unknown command.');
   if (!i.guild_id || !/^\d{1,25}$/.test(i.guild_id)) return reply('Use this inside a server.');
 
@@ -86,11 +95,11 @@ export async function handleInteraction(req: Request, env: Env, origin: string, 
     }
     case 'verify': {
       const signer = await loadSigner(env.SIGNING_JWK);
-      return reply(describe(await verifyGuild(env, guildId, signer.publicKey, nowMs)));
+      return reply(describe(await verifyGuild(env, guildId, signer, nowMs)));
     }
     case 'export': {
       if (!canManage) return reply('Only members with Manage Server can export the log.');
-      if (!env.ADMIN_SECRET) return reply('Export is not configured.');
+      if (!env.ADMIN_SECRET || env.ADMIN_SECRET.length < 32) return reply('Export is not configured.');
       const g = await getGuild(env.DB, guildId);
       if (!g) return reply('Nothing to export: Modseal is not on here.');
       const exp = Math.floor(nowMs / 1000) + LIMITS.exportSeconds;
@@ -103,4 +112,3 @@ export async function handleInteraction(req: Request, env: Env, origin: string, 
   }
 }
 
-export { buildExport };
