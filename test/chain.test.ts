@@ -174,13 +174,53 @@ describe('verifyExport', () => {
     f.checkpoints = f.checkpoints.filter((c) => c.seq <= 4);
     const r = await verifyExport(f, kp.pub);
     expect(r.ok).toBe(true);
+    expect(r.sealed).toBe(false);
     expect(r.unsignedTail).toBe(1);
   });
 
+  it('a log with every checkpoint stripped is never "sealed"', async () => {
+    const { file, kp } = await buildFile(4);
+    const f = clone(file);
+    f.checkpoints = [];
+    const r = await verifyExport(f, kp.pub);
+    expect(r.sealed).toBe(false);
+    expect(r.lastSignedSeq).toBe(0);
+  });
+
+  it('a forged log signed with the forger’s own key fails against the pinned key', async () => {
+    const { file: forged, kp: forger } = await buildFile(3);
+    const real = await keypair();
+    expect((await verifyExport(forged, forger.pub)).sealed).toBe(true); // self-consistent…
+    expect((await verifyExport(forged, real.pub)).ok).toBe(false); // …but not ours
+  });
+
+  it('rejects seq 0, duplicate checkpoints and oversized fields', async () => {
+    const { file, kp } = await buildFile(3);
+    const f = clone(file);
+    f.checkpoints.push(f.checkpoints[0]!);
+    expect((await verifyExport(f, kp.pub)).ok).toBe(false);
+    const z = clone(file);
+    z.checkpoints.push({ ...z.checkpoints[0]!, seq: 0 });
+    expect((await verifyExport(z, kp.pub)).ok).toBe(false);
+    const big = clone(file);
+    big.entries[0]!.reason = 'x'.repeat(5000);
+    expect((await verifyExport(big, kp.pub)).ok).toBe(false);
+  });
+
+  it('caps the problem list on hostile files', async () => {
+    const { file, kp } = await buildFile(2);
+    const f = clone(file) as unknown as { entries: unknown[] };
+    f.entries = Array.from({ length: 5000 }, () => ({ junk: 1 }));
+    const r = await verifyExport(f, kp.pub);
+    expect(r.problems.length).toBeLessThanOrEqual(100);
+    expect(r.truncated).toBe(true);
+  });
+
   it('rejects junk', async () => {
-    expect((await verifyExport(null)).ok).toBe(false);
-    expect((await verifyExport({ format: 'nope' })).ok).toBe(false);
-    expect((await verifyExport({ format: FORMAT, guild_id: 'abc', entries: [], checkpoints: [], public_key: '' })).ok).toBe(false);
+    const k = (await keypair()).pub;
+    expect((await verifyExport(null, k)).ok).toBe(false);
+    expect((await verifyExport({ format: 'nope' }, k)).ok).toBe(false);
+    expect((await verifyExport({ format: FORMAT, guild_id: 'abc', entries: [], checkpoints: [], public_key: '' }, k)).ok).toBe(false);
     const { file, kp } = await buildFile(2);
     const f = clone(file) as unknown as { entries: unknown[] };
     f.entries[0] = { hello: 'world' };

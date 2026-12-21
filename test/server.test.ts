@@ -56,7 +56,9 @@ async function signedRequest(key: CryptoKey, body: object, ts = Math.floor(T0 / 
 
 const ADMIN_PERMS = String(1n << 5n);
 const VIEW_PERMS = String(1n << 7n);
+let nextId = 9000n;
 const cmd = (sub: string, perms = ADMIN_PERMS, options?: unknown[]) => ({
+  id: String(nextId++),
   type: 2,
   guild_id: G,
   member: { permissions: perms },
@@ -107,7 +109,7 @@ describe('ingest + cron', () => {
     expect(r3[0]!.added).toBe(0);
 
     const signer = await loadSigner(env.SIGNING_JWK);
-    const file = await buildExport(env, G, signer.publicKey, T0);
+    const file = await buildExport(env, G, signer, T0);
     expect(file.entries.map((e) => e.an)).toEqual(['MEMBER_BAN_ADD', 'CHANNEL_DELETE', 'MEMBER_KICK']);
     expect(file.entries.some((e) => e.reason === 'before enable')).toBe(false);
     expect(file.checkpoints.length).toBe(2);
@@ -123,7 +125,7 @@ describe('ingest + cron', () => {
     const row = await env.DB.prepare('SELECT body FROM entries WHERE guild_id = ? AND seq = 2').bind(G).first<{ body: string }>();
     await env.DB.prepare('UPDATE entries SET body = ? WHERE guild_id = ? AND seq = 2').bind(row!.body.replace('r2', 'ok'), G).run();
     const signer = await loadSigner(env.SIGNING_JWK);
-    const v = await verifyExport(await buildExport(env, G, signer.publicKey, T0), signer.publicKey);
+    const v = await verifyExport(await buildExport(env, G, signer, T0, false), signer.publicKey);
     expect(v.ok).toBe(false);
     expect(v.firstBad).toBe(2);
   });
@@ -135,7 +137,8 @@ describe('ingest + cron', () => {
     const signer = await loadSigner(env.SIGNING_JWK);
     const { fetcher } = fakeDiscord(log);
     const results = await Promise.allSettled([ingestGuild(env, fetcher, signer, g, T0 + 1), ingestGuild(env, fetcher, signer, g, T0 + 2)]);
-    expect(results.filter((r) => r.status === 'fulfilled').length).toBe(1);
+    const added = results.map((r) => (r.status === 'fulfilled' ? r.value.added : 0)).sort();
+    expect(added).toEqual([0, 2]);
     const n = await env.DB.prepare('SELECT COUNT(*) AS n FROM entries').first<{ n: number }>();
     expect(n!.n).toBe(2);
     expect((await getGuild(env.DB, G))!.seq).toBe(2);
@@ -197,6 +200,75 @@ describe('interactions', () => {
     expect(await content(await call(cmd('disable', ADMIN_PERMS, [{ name: 'purge', type: 5, value: true }])))).toContain('deleted');
     expect(await getGuild(env.DB, G)).toBeNull();
     expect((await env.DB.prepare('SELECT COUNT(*) AS n FROM entries').first<{ n: number }>())!.n).toBe(0);
+  });
+});
+
+describe('review fixes', () => {
+  let env: Env;
+  let dk: CryptoKey;
+  beforeEach(async () => ({ env, discordKey: dk } = await setup()));
+  const call = async (body: object) => handleInteraction(await signedRequest(dk, body), env, 'https://modseal.pages.dev', T0);
+
+  it('a replayed interaction runs only once', async () => {
+    const body = cmd('enable');
+    expect((await call(body)).status).toBe(200);
+    expect((await call(body)).status).toBe(409);
+  });
+
+  it('rejects oversized bodies before reading them', async () => {
+    const req = new Request('https://x/api/interactions', { method: 'POST', body: 'x', headers: { 'content-length': '999999' } });
+    expect((await handleInteraction(req, env, '', T0)).status).toBe(413);
+  });
+
+  it('a purge during a running ingest leaves nothing behind', async () => {
+    await enableGuild(env.DB, G, T0);
+    const g = (await getGuild(env.DB, G))!;
+    const signer = await loadSigner(env.SIGNING_JWK);
+    const { disableGuild } = await import('../server/core');
+    await disableGuild(env.DB, G, true); // happens while the cron run is fetching
+    await ingestGuild(env, fakeDiscord([{ id: id(1000), action_type: 22 }]).fetcher, signer, g, T0 + 1);
+    expect((await env.DB.prepare('SELECT COUNT(*) AS n FROM entries').first<{ n: number }>())!.n).toBe(0);
+    expect((await env.DB.prepare('SELECT COUNT(*) AS n FROM checkpoints').first<{ n: number }>())!.n).toBe(0);
+  });
+
+  it('a disable during a running ingest is not undone (success or error path)', async () => {
+    await enableGuild(env.DB, G, T0);
+    const g = (await getGuild(env.DB, G))!;
+    const signer = await loadSigner(env.SIGNING_JWK);
+    const { disableGuild } = await import('../server/core');
+    await disableGuild(env.DB, G, false);
+    await ingestGuild(env, async () => new Response('{}', { status: 500 }), signer, g, T0 + 1);
+    expect((await getGuild(env.DB, G))!.enabled).toBe(0);
+    await ingestGuild(env, fakeDiscord([{ id: id(1000), action_type: 22 }]).fetcher, signer, g, T0 + 2);
+    expect((await getGuild(env.DB, G))!.seq).toBe(0);
+  });
+
+  it('re-enabling skips what happened while it was off', async () => {
+    const log = [{ id: id(1000), action_type: 22, reason: 'while on' }];
+    const { fetcher } = fakeDiscord(log);
+    await enableGuild(env.DB, G, T0);
+    await runCron(env, fetcher, T0 + 1500);
+    const { disableGuild } = await import('../server/core');
+    await disableGuild(env.DB, G, false);
+    log.push({ id: id(5000), action_type: 22, reason: 'while off' });
+    await enableGuild(env.DB, G, T0 + 10_000);
+    log.push({ id: id(20_000), action_type: 20, reason: 'after re-enable' });
+    await runCron(env, fetcher, T0 + 30_000);
+    const signer = await loadSigner(env.SIGNING_JWK);
+    const file = await buildExport(env, G, signer, T0);
+    expect(file.entries.map((e) => e.reason)).toEqual(['while on', 'after re-enable']);
+    expect((await verifyExport(file, signer.publicKey)).sealed).toBe(true);
+  });
+
+  it('export seals the newest entry; /verify judges only stored seals', async () => {
+    await enableGuild(env.DB, G, T0);
+    await runCron(env, fakeDiscord([{ id: id(1000), action_type: 22 }]).fetcher, T0 + 2000);
+    await env.DB.prepare('DELETE FROM checkpoints').run(); // lose the stored seal
+    const signer = await loadSigner(env.SIGNING_JWK);
+    expect((await verifyExport(await buildExport(env, G, signer, T0), signer.publicKey)).sealed).toBe(true);
+    const { verifyGuild } = await import('../server/core');
+    const v = await verifyGuild(env, G, signer, T0);
+    expect(v.sealed).toBe(false);
   });
 });
 
