@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Modseal · moderation logs you can prove</title>
+    <meta name="description" content="A Discord bot that hash-chains every moderation action and signs checkpoints, plus a verifier that checks the log in your browser. Edits, deletions and reordering show up." />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="theme-color" content="#0e0d0c" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="canonical" href="https://modseal.pages.dev/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Modseal" />
+    <meta property="og:description" content="Moderation logs with proof. Change one entry and the seal breaks." />
+    <meta property="og:url" content="https://modseal.pages.dev/" />
+  </head>
+  <body>
+    <a class="skip" href="#verify">Skip to the verifier</a>
+    <header class="top">
+      <a class="brand" href="/" aria-label="Modseal home">
+        <img src="/favicon.svg" alt="" width="28" height="28" />
+        <span>modseal</span>
+      </a>
+      <nav aria-label="Main">
+        <a href="#verify">Verify</a>
+        <a href="#how">How it works</a>
+        <a href="#privacy">Privacy</a>
+        <a href="https://github.com/HexDrifter0/modseal" rel="noopener">GitHub</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero">
+        <p class="kicker">Audit logging with proof</p>
+        <h1>Moderation logs<br />you can <em>prove</em>.</h1>
+        <p class="lede">Modseal records your server’s bans, kicks, timeouts and role or channel changes into a hash chain and signs it every few minutes. If anyone edits, deletes or reorders an entry later, the seal breaks and this page shows where. Keep your exports: an older signed export catches even a full rewrite.</p>
+        <div class="cta">
+          <a class="btn primary" id="invite" href="#how">Add to Discord</a>
+          <a class="btn" href="#verify">Check a log</a>
+        </div>
+      </section>
+
+      <section id="verify" class="panel" aria-labelledby="verify-h">
+        <h2 id="verify-h">Verify a log</h2>
+        <p class="muted">Run <code>/modseal export</code> in your server, download the file, and drop it here. Everything is checked in your browser. Nothing is uploaded.</p>
+        <label class="drop" id="drop">
+          <input type="file" id="file" accept="application/json,.json" />
+          <span class="drop-main">Drop the export here</span>
+          <span class="drop-sub">or tap to choose a .json file</span>
+        </label>
+        <div class="demo">
+          <span class="muted">No export yet?</span>
+          <button class="btn small" id="demo-ok" type="button">Try a clean demo log</button>
+          <button class="btn small" id="demo-bad" type="button">Try a tampered one</button>
+        </div>
+        <div id="result" class="result" role="status" aria-live="polite" hidden></div>
+        <ol id="entries" class="entries" hidden></ol>
+      </section>
+
+      <section id="how" class="panel" aria-labelledby="how-h">
+        <h2 id="how-h">How it works</h2>
+        <ol class="steps">
+          <li><b>Chain.</b> Each action is stored with the hash of the one before it. Change one entry and every link after it stops matching.</li>
+          <li><b>Seal.</b> Every few minutes the newest hash is signed with an Ed25519 key. Recomputing the whole chain doesn’t help a forger: the old signatures won’t match. Only the key holder could re-sign everything, and an older export you kept would expose that.</li>
+          <li><b>Check.</b> <code>/modseal verify</code> rechecks it in Discord. Or export it and check it here, against the public key this site serves.</li>
+        </ol>
+        <h3>Commands</h3>
+        <ul class="cmds">
+          <li><code>/modseal enable</code> starts recording (Manage Server). Older history isn’t imported.</li>
+          <li><code>/modseal status</code> shows how many actions are sealed.</li>
+          <li><code>/modseal verify</code> checks the chain and every signature.</li>
+          <li><code>/modseal export</code> gives a 15-minute download link (Manage Server).</li>
+          <li><code>/modseal disable</code> stops it; add <code>purge</code> to delete everything.</li>
+        </ul>
+        <h3>What it can’t do</h3>
+        <p class="muted">It proves the log wasn’t changed after it was sealed. It can’t prove a ban was fair, and it only sees what Discord’s audit log shows. Actions between the last seal and an export are listed as “not signed yet”. Discord keeps audit logs for 45 days, so Modseal must be on before the action happens.</p>
+      </section>
+
+      <section id="privacy" class="panel" aria-labelledby="privacy-h">
+        <h2 id="privacy-h">Privacy</h2>
+        <ul class="cmds">
+          <li><b>Opt-in per server.</b> Nothing is stored until a manager runs <code>/modseal enable</code>.</li>
+          <li><b>Minimal data.</b> Discord ids, the action type, the reason the moderator typed, and the <em>names</em> of changed fields. Never message content, never old or new values.</li>
+          <li><b>Only one permission:</b> View Audit Log.</li>
+          <li><b>Delete anytime:</b> <code>/modseal disable purge:true</code> removes every row for the server.</li>
+          <li><b>Where:</b> Cloudflare D1. No analytics, no cookies, no trackers.</li>
+          <li><b>RGPD / GDPR:</b> the server that enables it decides what’s logged. To ask for data about you, contact that server’s staff or open an issue on GitHub.</li>
+        </ul>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <span>Modseal · MIT · by HexDrifter</span>
+      <span class="muted" id="keyline">Signing key: loading…</span>
+    </footer>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
